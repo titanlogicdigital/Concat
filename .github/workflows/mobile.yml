@@ -220,6 +220,8 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('android-native/**/*.gradle.kts', 'android-native/gradle/**', 'android-native/gradle.properties') }}
           restore-keys: gradle-${{ runner.os }}-
       - name: Build the APK
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
           set -o pipefail
           {

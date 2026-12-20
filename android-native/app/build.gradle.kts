@@ -43,6 +43,8 @@ android {
         // CI's emulator build only (-Psmoke=true): exports a pushed clip on
         // launch, see Smoke.kt. The APK that ships never carries it.
         buildConfigField("boolean", "SMOKE", (findProperty("smoke") == "true").toString())
+        val groqKey = (System.getenv("GROQ_API_KEY") ?: findProperty("groqKey") as String? ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "GROQ_API_KEY", "\"$groqKey\"")
     }
 
     buildTypes {

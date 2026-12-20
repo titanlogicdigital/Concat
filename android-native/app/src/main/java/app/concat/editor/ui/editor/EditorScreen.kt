@@ -439,6 +439,14 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 catalogueShelf = shelf
                             },
                             model = model,
+                            trimSilence = {
+                                panel = Panel.YouReel
+                                youreel.run(model, clean = false)
+                            },
+                            cleanTakes = {
+                                panel = Panel.YouReel
+                                youreel.runCleanFromMap(model)
+                            },
                         ),
                     )
                     Toolbar(tools, key = "${selected?.kind}-${selected != null}-$menu")
@@ -619,6 +627,8 @@ private class ToolActions(
     val split: () -> Unit,
     val catalogue: (Shelf, Boolean) -> Unit,
     val model: EditorViewModel,
+    val trimSilence: () -> Unit = {},
+    val cleanTakes: () -> Unit = {},
 )
 
 /** The toolbar for what is selected (or the menu open when nothing is): only what the engine does. */
@@ -684,6 +694,10 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
     val moved = selected.scale != 1.0 || selected.offsetX != 0.0 || selected.offsetY != 0.0 || selected.rotation != 0.0
     return buildList {
         add(back)
+        if (selected.kind == ClipKind.Video) {
+            add(Tool(ConcatIcons.Razor, "Trim Silence", active = panel == Panel.YouReel, onClick = a.trimSilence))
+            add(Tool(ConcatIcons.Sparkle, "Clean", active = panel == Panel.YouReel, onClick = a.cleanTakes))
+        }
         if (selected.kind == ClipKind.Text) add(Tool(ConcatIcons.TextMark, stringResource(R.string.titleBar_edit), active = panel == Panel.TextEdit, onClick = open(Panel.TextEdit)))
         add(Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = a.split))
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))

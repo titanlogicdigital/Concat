@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import app.concat.editor.BuildConfig
 import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.Commands
@@ -61,7 +62,15 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class YouReelSegment(val index: Int, val start: Double, val end: Double, val text: String)
+data class YouReelSegment(
+    val index: Int,
+    val start: Double,
+    val end: Double,
+    val text: String,
+    val group: Int = 0,
+    val take: Int = 0,
+    val clipId: String? = null,
+)
 
 data class YouReelUi(
     val clipId: String? = null,
@@ -88,16 +97,110 @@ private data class Phrase(val start: Double, val end: Double, val text: String)
 class YouReelViewModel(application: Application, private val path: String) : AndroidViewModel(application) {
     private val api = application.concat.api
     private val prefs = application.getSharedPreferences("youreel", Context.MODE_PRIVATE)
+    private val mapKey = "map_${path.hashCode()}"
     private val _ui = MutableStateFlow(
         YouReelUi(
-            apiKey = prefs.getString("groq_key", "") ?: "",
-            keySaved = !prefs.getString("groq_key", "").isNullOrBlank(),
+            apiKey = prefs.getString("groq_key", "").orEmpty().ifBlank { BuildConfig.GROQ_API_KEY },
+            keySaved = !prefs.getString("groq_key", "").isNullOrBlank() || BuildConfig.GROQ_API_KEY.isNotBlank(),
+            segments = loadMap(),
         )
     )
     val ui: StateFlow<YouReelUi> = _ui
     private var work: Job? = null
 
-    fun chooseClip(id: String) = _ui.update { if (it.busy || it.clipId == id) it else it.copy(clipId = id, segments = emptyList(), keep = null, message = null, error = null) }
+    private fun saveMap(rows: List<YouReelSegment>) {
+        val arr = JSONArray()
+        for (r in rows) {
+            arr.put(
+                JSONObject()
+                    .put("i", r.index)
+                    .put("s", r.start)
+                    .put("e", r.end)
+                    .put("tx", r.text)
+                    .put("g", r.group)
+                    .put("t", r.take)
+                    .put("cid", r.clipId ?: "")
+            )
+        }
+        prefs.edit().putString(mapKey, arr.toString()).apply()
+    }
+
+    private fun loadMap(): List<YouReelSegment> {
+        val raw = prefs.getString(mapKey, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { idx ->
+                val o = arr.getJSONObject(idx)
+                YouReelSegment(
+                    index = o.optInt("i", idx),
+                    start = o.optDouble("s", 0.0),
+                    end = o.optDouble("e", 0.0),
+                    text = o.optString("tx", ""),
+                    group = o.optInt("g", 0),
+                    take = o.optInt("t", 0),
+                    clipId = o.optString("cid", "").ifBlank { null },
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** Cleans using the saved backend transcript map (without re-transcribing if already mapped). */
+    fun runCleanFromMap(editor: EditorViewModel) {
+        val now = _ui.value
+        if (now.busy) return
+        val mapped = now.segments.filter { !it.clipId.isNullOrBlank() && it.text.isNotBlank() }
+        if (mapped.isEmpty()) {
+            run(editor, clean = true)
+            return
+        }
+        val key = now.apiKey.trim()
+        if (key.isBlank()) {
+            _ui.update { it.copy(error = "Add your Groq API key first") }
+            return
+        }
+        val view = editor.ui.value.view ?: return
+        val liveIds = view.clips.map { it.id }.toSet()
+        val liveMapped = mapped.filter { it.clipId in liveIds }
+        if (liveMapped.isEmpty()) {
+            run(editor, clean = true)
+            return
+        }
+        editor.pause()
+        _ui.update { it.copy(busy = true, stage = "AI cleaning from map", error = null, message = null) }
+        work = viewModelScope.launch {
+            try {
+                val phrases = liveMapped.map { Phrase(it.start, it.end, it.text) }
+                val keepIdx = withContext(Dispatchers.IO) { groqClean(key, phrases) }.toSet()
+                val dropIds = liveMapped.mapIndexedNotNull { i, seg -> if (i !in keepIdx) seg.clipId else null }
+                val keepClipIds = liveMapped.mapIndexedNotNull { i, seg -> if (i in keepIdx) seg.clipId else null }.toSet()
+                if (dropIds.isNotEmpty()) {
+                    _ui.update { it.copy(stage = "removing ${dropIds.size} clips") }
+                    editor.edit("Clean") {
+                        var fresh = api.get(path)
+                        val existing = fresh.clips.map { it.id }.toSet()
+                        val toDrop = dropIds.filter { it in existing }
+                        if (toDrop.isNotEmpty()) fresh = api.apply(path, Commands.removeClips(toDrop, ripple = true))
+                        fresh
+                    }
+                }
+                val newSegs = liveMapped.filter { it.clipId in keepClipIds }
+                saveMap(newSegs)
+                _ui.update {
+                    it.copy(
+                        busy = false, stage = "", segments = newSegs,
+                        keep = newSegs.indices.toSet(),
+                        message = "Kept ${newSegs.size} of ${liveMapped.size} clips",
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _ui.update { it.copy(busy = false, stage = "", error = error.message ?: "Clean failed") }
+            }
+        }
+    }
+
+    fun chooseClip(id: String) = _ui.update { if (it.busy || it.clipId == id) it else it.copy(clipId = id, message = null, error = null) }
     fun setKeyDraft(value: String) = _ui.update { it.copy(apiKey = value, keySaved = false) }
 
     fun saveKey() {
@@ -230,8 +333,8 @@ class YouReelViewModel(application: Application, private val path: String) : And
                 ranges.add(a to b)
             }
         }
-        val rows = phrases.mapIndexed { i, phrase ->
-            YouReelSegment(i, phrase.start / speed, minOf(phrase.end / speed, clip.duration), phrase.text)
+        val rows = groupTakes(phrases).mapIndexed { i, (phrase, grp, tk) ->
+            YouReelSegment(i, phrase.start / speed, minOf(phrase.end / speed, clip.duration), phrase.text, grp, tk)
         }
         if (ranges.isEmpty()) {
             _ui.update { it.copy(busy = false, stage = "", error = "Nothing kept", segments = rows, keep = chosen) }
@@ -244,7 +347,12 @@ class YouReelViewModel(application: Application, private val path: String) : And
                 val fresh = api.get(path)
                 val clipNow = fresh.clip(clip.id) ?: throw IllegalStateException("Clip is gone")
                 result = applyKeepRanges(fresh, clipNow, ranges)
-                _ui.update { it.copy(busy = false, stage = "", message = "Kept ${chosen.size} of ${phrases.size} clips") }
+                val afterClips = result.clips.filter { it.trackId == clipNow.trackId }.sortedBy { it.start }
+                val mappedRows = rows.filter { it.index in chosen }.mapIndexed { idx, seg ->
+                    seg.copy(clipId = afterClips.getOrNull(idx)?.id)
+                }
+                saveMap(mappedRows)
+                _ui.update { it.copy(busy = false, stage = "", segments = mappedRows, message = "Kept ${chosen.size} of ${phrases.size} clips") }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -290,7 +398,7 @@ class YouReelViewModel(application: Application, private val path: String) : And
 
     private companion object {
         const val GROQ_BASE = "https://api.groq.com/openai/v1"
-        val TRANSCRIBE_MODELS = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+        val TRANSCRIBE_MODELS = listOf("whisper-large-v3", "whisper-large-v3-turbo")
         val CLEAN_MODELS = listOf("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b")
         val FILLER = Regex("^(um+|uh+|ah+|er+|hmm+|like|so|okay|ok|hello|testing|\\s|\\.|,)+$", RegexOption.IGNORE_CASE)
     }
@@ -486,6 +594,42 @@ class YouReelViewModel(application: Application, private val path: String) : And
         out.add(Phrase(phraseStart, phraseEnd, parts.joinToString(" ")))
         return out.filter { phrase -> phrase.text.any { it.isLetterOrDigit() } }
     }
+
+    /** Tags identical/near-identical takes within a 3-clip window as G1·T1, G1·T2, etc. */
+    private fun groupTakes(phrases: List<Phrase>): List<Triple<Phrase, Int, Int>> {
+        val groups = IntArray(phrases.size)
+        val takes = IntArray(phrases.size)
+        var nextGrp = 0
+        fun norm(s: String) = s.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").trim()
+        fun sim(a: String, b: String): Double {
+            if (a == b) return 1.0
+            if (a.isEmpty() || b.isEmpty()) return 0.0
+            val wa = a.split(Regex("\\s+")).toSet()
+            val wb = b.split(Regex("\\s+")).toSet()
+            val inter = wa.intersect(wb).size.toDouble()
+            return (2.0 * inter) / (wa.size + wb.size)
+        }
+        for (i in phrases.indices) {
+            val ti = norm(phrases[i].text)
+            if (ti.isEmpty()) continue
+            for (j in maxOf(0, i - 3) until i) {
+                val tj = norm(phrases[j].text)
+                if (tj.isEmpty()) continue
+                val wordsOk = (ti.split(Regex("\\s+")).size >= 2 && tj.split(Regex("\\s+")).size >= 2) || ti == tj
+                if (wordsOk && sim(ti, tj) >= 0.62) {
+                    if (groups[j] == 0) {
+                        nextGrp++
+                        groups[j] = nextGrp
+                        takes[j] = 1
+                    }
+                    groups[i] = groups[j]
+                    takes[i] = (0 until i).count { groups[it] == groups[i] } + 1
+                    break
+                }
+            }
+        }
+        return phrases.mapIndexed { i, p -> Triple(p, groups[i], takes[i]) }
+    }
 }
 
 @Composable
@@ -529,8 +673,8 @@ fun YouReelSheet(youreel: YouReelViewModel, editor: EditorViewModel, preferClip:
             ui.message?.let { Text(it, color = Palette.text, fontSize = 12.sp) }
             if (ui.busy) JobProgress(ui.stage.ifBlank { "working" }, 0f)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { youreel.run(editor, clean = false) }, enabled = ready, modifier = Modifier.weight(1f)) { Text("Auto Trim") }
-                Button(onClick = { youreel.run(editor, clean = true) }, enabled = ready, modifier = Modifier.weight(1f)) { Text("Clean (AI)") }
+                Button(onClick = { youreel.run(editor, clean = false) }, enabled = ready, modifier = Modifier.weight(1f)) { Text("Trim Silence") }
+                Button(onClick = { youreel.runCleanFromMap(editor) }, enabled = ready, modifier = Modifier.weight(1f)) { Text("Clean") }
             }
             if (ui.busy) {
                 OutlinedButton(onClick = youreel::cancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
@@ -541,8 +685,9 @@ fun YouReelSheet(youreel: YouReelViewModel, editor: EditorViewModel, preferClip:
                 val keep = ui.keep
                 for (segment in ui.segments) {
                     val dropped = keep != null && !keep.contains(segment.index)
+                    val grpTag = if (segment.group > 0) "  ·  G${segment.group}·T${segment.take}" else ""
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text("${"%.1f".format(segment.start)}–${"%.1f".format(segment.end)}s", color = Palette.muted, fontSize = 10.sp)
+                        Text("${"%.1f".format(segment.start)}–${"%.1f".format(segment.end)}s$grpTag", color = if (segment.group > 0) ConcatColors.accent else Palette.muted, fontSize = 10.sp)
                         Text(segment.text, color = if (dropped) Palette.muted else Palette.text, fontSize = 12.sp)
                     }
                 }
