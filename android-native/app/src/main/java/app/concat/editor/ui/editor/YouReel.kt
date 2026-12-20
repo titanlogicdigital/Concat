@@ -97,7 +97,7 @@ class YouReelViewModel(application: Application, private val path: String) : And
         viewModelScope.launch { api.rawEvents.collect { tracker.offer(it) } }
     }
 
-    fun chooseClip(id: String) = _ui.update { if (it.busy) it else it.copy(clipId = id, segments = emptyList(), keep = null, message = null, error = null) }
+    fun chooseClip(id: String) = _ui.update { if (it.busy || it.clipId == id) it else it.copy(clipId = id, segments = emptyList(), keep = null, message = null, error = null) }
     fun chooseModel(id: String) = _ui.update { if (it.busy) it else it.copy(model = id) }
     fun setKeyDraft(value: String) = _ui.update { it.copy(apiKey = value, keySaved = false) }
 
