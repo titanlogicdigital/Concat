@@ -47,6 +47,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -90,6 +91,7 @@ class YouReelViewModel(application: Application, private val path: String) : And
     val ui: StateFlow<YouReelUi> = _ui
     private val tracker = JobTracker("captions", ::handle)
     private var pending: PendingAction? = null
+    private var work: Job? = null
 
     init {
         viewModelScope.launch { api.rawEvents.collect { tracker.offer(it) } }
@@ -106,11 +108,13 @@ class YouReelViewModel(application: Application, private val path: String) : And
     }
 
     fun cancel() {
+        work?.cancel()
+        work = null
+        pending = null
         val job = tracker.job
+        _ui.update { it.copy(busy = false, stage = "", fraction = 0f) }
         if (job == null) {
             tracker.stop()
-            pending = null
-            _ui.update { it.copy(busy = false, stage = "", fraction = 0f) }
             return
         }
         viewModelScope.launch { runCatching { api.captionsCancel(job) } }
@@ -171,7 +175,7 @@ class YouReelViewModel(application: Application, private val path: String) : And
                     } catch (error: Exception) {
                         _ui.update { it.copy(busy = false, stage = "", error = error.message ?: "Clean failed") }
                     }
-                }
+                }.also { work = it }
             }
             "captions.failed" -> {
                 tracker.stop()
