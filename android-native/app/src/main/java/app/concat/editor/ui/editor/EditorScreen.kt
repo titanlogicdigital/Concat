@@ -400,7 +400,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.Captions -> CaptionsSheet(captions, model, preferClip = selected?.id, onDismiss = close)
                                 Panel.Speech -> SpeechSheet(speech, model, onDismiss = close)
                                 Panel.Voiceover -> VoiceoverSheet(voiceover, model, onDismiss = close)
-                                Panel.YouReel -> YouReelSheet(youreel, model, preferClip = selected?.id, onDismiss = close)
+                                Panel.YouReel -> YouReelSheet(youreel, model, preferClip = selected?.id, onDismiss = { youreel.setMode("view"); close() })
                                 null -> Unit
                             }
                         }
@@ -441,11 +441,11 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                             model = model,
                             trimSilence = {
                                 panel = Panel.YouReel
-                                youreel.run(model, clean = false)
+                                youreel.run(model, clean = false, preferClipId = selected?.id)
                             },
                             cleanTakes = {
                                 panel = Panel.YouReel
-                                youreel.runCleanFromMap(model)
+                                youreel.runCleanFromMap(model, preferClipId = selected?.id)
                             },
                         ),
                     )
@@ -654,7 +654,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
                     a.openPanel(Panel.Filters)
                 },
                 Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)),
-                Tool(ConcatIcons.Sparkle, "YouReel", active = panel == Panel.YouReel, onClick = open(Panel.YouReel)),
+                Tool(ConcatIcons.Sparkle, "Map", active = panel == Panel.YouReel, onClick = open(Panel.YouReel)),
                 Tool(ConcatIcons.Transition, stringResource(R.string.mediaPane_transitions), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)),
                 Tool(ConcatIcons.Fit, stringResource(R.string.phoneEditor_aspect), active = panel == Panel.Aspect, onClick = open(Panel.Aspect)),
                 Tool(ConcatIcons.Slot, stringResource(R.string.clipInspector_background), active = panel == Panel.Background, onClick = open(Panel.Background)),
@@ -695,8 +695,8 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
     return buildList {
         add(back)
         if (selected.kind == ClipKind.Video) {
-            add(Tool(ConcatIcons.Razor, "Trim Silence", active = panel == Panel.YouReel, onClick = a.trimSilence))
-            add(Tool(ConcatIcons.Sparkle, "Clean", active = panel == Panel.YouReel, onClick = a.cleanTakes))
+            add(Tool(ConcatIcons.Razor, "Trim Silence", active = panel == Panel.YouReel && false, onClick = a.trimSilence))
+            add(Tool(ConcatIcons.Sparkle, "Clean", active = panel == Panel.YouReel && false, onClick = a.cleanTakes))
         }
         if (selected.kind == ClipKind.Text) add(Tool(ConcatIcons.TextMark, stringResource(R.string.titleBar_edit), active = panel == Panel.TextEdit, onClick = open(Panel.TextEdit)))
         add(Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = a.split))
@@ -713,7 +713,6 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         if (selected.placeable) add(Tool(ConcatIcons.Wand, stringResource(R.string.phoneClipLook_animation), active = panel == Panel.Animation, onClick = open(Panel.Animation)))
         if (picture) add(Tool(ConcatIcons.Frame, stringResource(R.string.clipInspector_crop), active = panel == Panel.Crop, onClick = open(Panel.Crop)))
         if (picture) add(Tool(ConcatIcons.MaskCircle, stringResource(R.string.mask_title), active = panel == Panel.Mask, onClick = open(Panel.Mask)))
-        if (selected.kind == ClipKind.Video) add(Tool(ConcatIcons.Sparkle, "YouReel", active = panel == Panel.YouReel, onClick = open(Panel.YouReel)))
         if (picture) add(Tool(ConcatIcons.Pause, stringResource(R.string.timelinePane_freeze), onClick = m::freeze))
         if (selected.kind == ClipKind.Video || selected.kind == ClipKind.Audio) {
             val running = a.reversing
