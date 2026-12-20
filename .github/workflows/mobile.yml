@@ -225,7 +225,13 @@ jobs:
           {
             android-native/build-rust.sh release ${{ matrix.target }}
             cd android-native
-            ./gradlew --no-daemon assembleRelease -Pabis=${{ matrix.android_abi }} ${{ !matrix.ship && '-Psmoke=true' || '' }}
+            ok=0
+            for attempt in 1 2 3 4 5; do
+              if ./gradlew --no-daemon assembleRelease -Pabis=${{ matrix.android_abi }} ${{ !matrix.ship && '-Psmoke=true' || '' }} -Dorg.gradle.internal.repository.max.retries=6 -Dorg.gradle.internal.repository.initial.backoff=3000; then ok=1; break; fi
+              echo "Gradle attempt $attempt failed; retrying in $((attempt * 30))s"
+              sleep $((attempt * 30))
+            done
+            test "$ok" = 1
           } 2>&1 | tee src/build.log
           ls -l "$APK"
 
