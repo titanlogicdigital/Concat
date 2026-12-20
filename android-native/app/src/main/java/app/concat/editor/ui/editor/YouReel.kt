@@ -362,11 +362,12 @@ class YouReelViewModel(application: Application, private val path: String) : And
                     continue
                 }
                 val content = JSONObject(reply).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content") ?: ""
-                val json = Regex("\\{[\\s\\S]*\\}").find(content)?.value ?: run {
+                val match = Regex("\\{[\\s\\S]*\\}").find(content)
+                if (match == null) {
                     lastError = "Groq replied without JSON"
                     continue
                 }
-                val array = JSONObject(json).optJSONArray("keep") ?: JSONArray()
+                val array = JSONObject(match.value).optJSONArray("keep") ?: JSONArray()
                 return (0 until array.length()).mapNotNull { i ->
                     val value = array.optInt(i, -1)
                     value.takeIf { it >= 0 }
