@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // YouReel extras: Smart Trim (speech-only cuts) and Clean (Groq keeps complete takes).
+// Both send the clip's audio to Groq: Whisper for word timings, the LLM for cleanup.
+// No on-phone speech model download is needed.
 
 package app.concat.editor.ui.editor
 
 import android.app.Application
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,20 +37,19 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
-import app.concat.editor.api.CaptionSegment
 import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.Commands
-import app.concat.editor.api.JobTracker
 import app.concat.editor.api.ProjectView
-import app.concat.editor.api.errorMessage
-import app.concat.editor.api.wasCancelled
 import app.concat.editor.concat
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.theme.ConcatColors
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,12 +65,10 @@ data class YouReelSegment(val index: Int, val start: Double, val end: Double, va
 
 data class YouReelUi(
     val clipId: String? = null,
-    val model: String? = null,
     val apiKey: String = "",
     val keySaved: Boolean = false,
     val busy: Boolean = false,
     val stage: String = "",
-    val fraction: Float = 0f,
     val error: String? = null,
     val message: String? = null,
     val segments: List<YouReelSegment> = emptyList(),
@@ -76,29 +79,25 @@ private data class SpokenWord(val start: Double, val end: Double, val text: Stri
 
 private data class Phrase(val start: Double, val end: Double, val text: String)
 
-private data class PendingAction(val clean: Boolean, val clip: Clip, val editor: EditorViewModel)
-
 /**
  * YouReel's two workflow tools over the Concat engine: Auto Trim hears the
- * chosen clip with the engine's speech model, cuts everything that is not
- * speech; Clean sends the spoken phrases to Groq and keeps only the complete
+ * chosen clip through Groq Whisper and cuts everything that is not speech;
+ * Clean sends the spoken phrases to Groq's LLM and keeps only the complete
  * takes. Both edit through the editor, one undoable step each.
  */
 class YouReelViewModel(application: Application, private val path: String) : AndroidViewModel(application) {
     private val api = application.concat.api
     private val prefs = application.getSharedPreferences("youreel", Context.MODE_PRIVATE)
-    private val _ui = MutableStateFlow(YouReelUi(apiKey = prefs.getString("groq_key", "") ?: "", keySaved = !prefs.getString("groq_key", "").isNullOrBlank()))
+    private val _ui = MutableStateFlow(
+        YouReelUi(
+            apiKey = prefs.getString("groq_key", "") ?: "",
+            keySaved = !prefs.getString("groq_key", "").isNullOrBlank(),
+        )
+    )
     val ui: StateFlow<YouReelUi> = _ui
-    private val tracker = JobTracker("captions", ::handle)
-    private var pending: PendingAction? = null
     private var work: Job? = null
 
-    init {
-        viewModelScope.launch { api.rawEvents.collect { tracker.offer(it) } }
-    }
-
     fun chooseClip(id: String) = _ui.update { if (it.busy || it.clipId == id) it else it.copy(clipId = id, segments = emptyList(), keep = null, message = null, error = null) }
-    fun chooseModel(id: String) = _ui.update { if (it.busy) it else it.copy(model = id) }
     fun setKeyDraft(value: String) = _ui.update { it.copy(apiKey = value, keySaved = false) }
 
     fun saveKey() {
@@ -110,90 +109,113 @@ class YouReelViewModel(application: Application, private val path: String) : And
     fun cancel() {
         work?.cancel()
         work = null
-        pending = null
-        val job = tracker.job
-        _ui.update { it.copy(busy = false, stage = "", fraction = 0f) }
-        if (job == null) {
-            tracker.stop()
-            return
-        }
-        viewModelScope.launch { runCatching { api.captionsCancel(job) } }
+        _ui.update { it.copy(busy = false, stage = "") }
     }
 
     fun run(editor: EditorViewModel, clean: Boolean) {
         val now = _ui.value
         if (now.busy) return
-        val clip = editor.ui.value.view?.clip(now.clipId) ?: return
-        val model = now.model ?: return
+        val view = editor.ui.value.view ?: return
+        val clip = view.clip(now.clipId) ?: return
         if (clip.kind != ClipKind.Video) return
-        if (clean && now.apiKey.isBlank()) {
+        val key = now.apiKey.trim()
+        if (key.isBlank()) {
             _ui.update { it.copy(error = "Add your Groq API key first") }
             return
         }
+        val media = view.mediaOf(clip)
+        if (media == null || !File(media.path).exists()) {
+            _ui.update { it.copy(error = "This clip's source file is missing") }
+            return
+        }
         editor.pause()
-        pending = PendingAction(clean, clip, editor)
-        _ui.update { it.copy(busy = true, stage = "starting", fraction = 0f, error = null, message = null, segments = emptyList(), keep = null) }
-        tracker.expect()
-        viewModelScope.launch {
+        _ui.update { it.copy(busy = true, stage = "reading audio", error = null, message = null, segments = emptyList(), keep = null) }
+        val temp = File(getApplication<Application>().cacheDir, "youreel-${UUID.randomUUID()}.m4a")
+        val sourcePath = media.path
+        val speed = if (clip.speed > 0.0) clip.speed else 1.0
+        work = viewModelScope.launch {
             try {
-                tracker.start(api.captionsTranscribe(path, clip.id, model, null))
+                withContext(Dispatchers.IO) { extractAudio(sourcePath, clip, temp) }
+                _ui.update { it.copy(stage = "transcribing with Groq") }
+                val words = withContext(Dispatchers.IO) { groqTranscribe(key, temp, clip.duration * speed) }
+                val phrases = phrasesFrom(words)
+                if (phrases.isEmpty()) {
+                    _ui.update { it.copy(busy = false, stage = "", error = "No speech found in this clip") }
+                    return@launch
+                }
+                val keep = if (!clean) {
+                    phrases.indices.toList()
+                } else {
+                    _ui.update { it.copy(stage = "AI cleaning") }
+                    withContext(Dispatchers.IO) { groqClean(key, phrases) }
+                }
+                val chosen = keep.filter { it in phrases.indices }.toSet()
+                applyPhrases(clip, editor, phrases, chosen)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                tracker.stop()
-                pending = null
-                _ui.update { it.copy(busy = false, stage = "", error = error.message ?: "Could not start transcription") }
+                _ui.update { it.copy(busy = false, stage = "", error = error.message ?: "YouReel failed") }
+            } finally {
+                runCatching { temp.delete() }
             }
         }
     }
 
-    private fun handle(event: JSONObject) {
-        when (event.optString("event")) {
-            "captions.progress" -> _ui.update { it.copy(stage = event.optString("stage"), fraction = event.optDouble("fraction", 0.0).toFloat()) }
-            "captions.done" -> {
-                tracker.stop()
-                val action = pending ?: return
-                pending = null
-                val phrases = phrasesFrom(CaptionSegment.list(event.optJSONArray("segments")))
-                if (phrases.isEmpty()) {
-                    _ui.update { it.copy(busy = false, stage = "", error = "No speech found in this clip") }
-                    return
+    /** Copies just the audio track of the clip's source range into an .m4a, for Groq. */
+    private fun extractAudio(sourcePath: String, clip: Clip, out: File) {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(sourcePath)
+            var track = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    track = i
+                    format = f
+                    break
                 }
-                val editor = action.editor
-                viewModelScope.launch {
-                    try {
-                        val keep = if (!action.clean) {
-                            phrases.indices.toList()
-                        } else {
-                            _ui.update { it.copy(stage = "AI cleaning", fraction = 0f) }
-                            withContext(Dispatchers.IO) { groqClean(_ui.value.apiKey.trim(), phrases) }
-                        }
-                        val chosen = keep.filter { it in phrases.indices }.toSet()
-                        applyPhrases(action, editor, phrases, chosen)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        _ui.update { it.copy(busy = false, stage = "", error = error.message ?: "Clean failed") }
+            }
+            if (track < 0 || format == null) throw IllegalStateException("This clip has no audio track")
+            extractor.selectTrack(track)
+            val speed = if (clip.speed > 0.0) clip.speed else 1.0
+            val startUs = (clip.sourceStart * 1_000_000).toLong().coerceAtLeast(0L)
+            val endUs = ((clip.sourceStart + clip.duration * speed) * 1_000_000).toLong()
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var written = 0
+            try {
+                val outTrack = muxer.addTrack(format)
+                muxer.start()
+                val buffer = ByteBuffer.allocate(256 * 1024)
+                val info = MediaCodec.BufferInfo()
+                while (true) {
+                    val size = extractor.readSampleData(buffer, 0)
+                    if (size < 0) break
+                    val time = extractor.sampleTime
+                    if (time >= endUs) break
+                    if (time >= startUs - 20_000) {
+                        info.offset = 0
+                        info.size = size
+                        info.presentationTimeUs = (time - startUs).coerceAtLeast(0L)
+                        info.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        muxer.writeSampleData(outTrack, buffer, info)
+                        written++
                     }
-                }.also { work = it }
-            }
-            "captions.failed" -> {
-                tracker.stop()
-                pending = null
-                _ui.update {
-                    it.copy(
-                        busy = false,
-                        stage = "",
-                        fraction = 0f,
-                        error = if (event.wasCancelled()) null else event.errorMessage("Transcription failed"),
-                    )
+                    if (!extractor.advance()) break
                 }
+            } finally {
+                runCatching { muxer.stop() }
+                runCatching { muxer.release() }
             }
+            if (written == 0) throw IllegalStateException("Could not read this clip's audio")
+        } finally {
+            runCatching { extractor.release() }
         }
     }
 
-    private fun applyPhrases(action: PendingAction, editor: EditorViewModel, phrases: List<Phrase>, chosen: Set<Int>) {
-        val clip = action.clip
+    private fun applyPhrases(clip: Clip, editor: EditorViewModel, phrases: List<Phrase>, chosen: Set<Int>) {
         val speed = if (clip.speed > 0.0) clip.speed else 1.0
         val ranges = ArrayList<Pair<Double, Double>>()
         for (i in chosen.sorted()) {
@@ -208,12 +230,14 @@ class YouReelViewModel(application: Application, private val path: String) : And
                 ranges.add(a to b)
             }
         }
-        val rows = phrases.mapIndexed { i, phrase -> YouReelSegment(i, phrase.start / speed, phrase.end / speed, phrase.text) }
+        val rows = phrases.mapIndexed { i, phrase ->
+            YouReelSegment(i, phrase.start / speed, minOf(phrase.end / speed, clip.duration), phrase.text)
+        }
         if (ranges.isEmpty()) {
             _ui.update { it.copy(busy = false, stage = "", error = "Nothing kept", segments = rows, keep = chosen) }
             return
         }
-        _ui.update { it.copy(segments = rows, keep = chosen, stage = "cutting", fraction = 0f) }
+        _ui.update { it.copy(segments = rows, keep = chosen, stage = "cutting") }
         editor.edit("YouReel") {
             var result: ProjectView? = null
             try {
@@ -265,53 +289,103 @@ class YouReelViewModel(application: Application, private val path: String) : And
     }
 
     private companion object {
-        const val GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+        const val GROQ_BASE = "https://api.groq.com/openai/v1"
+        val TRANSCRIBE_MODELS = listOf("whisper-large-v3-turbo", "whisper-large-v3")
         val CLEAN_MODELS = listOf("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b")
         val FILLER = Regex("^(um+|uh+|ah+|er+|hmm+|like|so|okay|ok|hello|testing|\\s|\\.|,)+$", RegexOption.IGNORE_CASE)
     }
 
-    /** Words grouped into spoken phrases: a pause longer than 0.55s starts a new phrase. */
-    private fun phrasesFrom(segments: List<CaptionSegment>): List<Phrase> {
-        val words = ArrayList<SpokenWord>()
-        for (segment in segments) {
-            val array = segment.words
-            if (array != null && array.length() > 0) {
-                for (i in 0 until array.length()) {
-                    val word = array.optJSONObject(i) ?: continue
-                    val text = word.optString("text").trim()
-                    if (text.isEmpty()) continue
-                    val start = word.optDouble("start", Double.NaN)
-                    val end = word.optDouble("end", Double.NaN)
-                    if (start.isNaN() || end.isNaN() || end <= start) continue
-                    words.add(SpokenWord(start, end, text))
+    /** Sends the clip's audio to Groq Whisper and returns its words, seconds into the clip. */
+    private fun groqTranscribe(key: String, audio: File, clipSourceDuration: Double): List<SpokenWord> {
+        var lastError = "unknown error"
+        for (model in TRANSCRIBE_MODELS) {
+            val boundary = "----youreel" + UUID.randomUUID().toString().replace("-", "")
+            var connection: HttpURLConnection? = null
+            try {
+                val fields = listOf(
+                    "model" to model,
+                    "response_format" to "verbose_json",
+                    "timestamp_granularities[]" to "word",
+                )
+                val header = StringBuilder()
+                for ((name, value) in fields) {
+                    header.append("--").append(boundary).append("\r\n")
+                    header.append("Content-Disposition: form-data; name=\"").append(name).append("\"\r\n\r\n")
+                    header.append(value).append("\r\n")
                 }
-            } else {
-                val text = segment.text.trim()
-                if (text.isNotEmpty() && segment.end > segment.start) words.add(SpokenWord(segment.start, segment.end, text))
+                header.append("--").append(boundary).append("\r\n")
+                header.append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.m4a\"\r\n")
+                header.append("Content-Type: audio/mp4\r\n\r\n")
+                val headerBytes = header.toString().toByteArray(Charsets.UTF_8)
+                val trailerBytes = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+                val conn = (URL("$GROQ_BASE/audio/transcriptions").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 30000
+                    readTimeout = 180000
+                    doOutput = true
+                    setFixedLengthStreamingMode(headerBytes.size.toLong() + audio.length() + trailerBytes.size.toLong())
+                    setRequestProperty("Authorization", "Bearer $key")
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setRequestProperty("User-Agent", "youreel/1.0")
+                }
+                connection = conn
+                conn.outputStream.use { out ->
+                    out.write(headerBytes)
+                    audio.inputStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                    out.write(trailerBytes)
+                }
+                val code = conn.responseCode
+                val reply = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                if (code !in 200..299) {
+                    val detail = runCatching { JSONObject(reply).optJSONObject("error")?.optString("message") }.getOrNull()
+                    lastError = "Groq HTTP $code" + if (detail.isNullOrBlank()) "" else ": $detail"
+                    continue
+                }
+                val json = JSONObject(reply)
+                val words = ArrayList<SpokenWord>()
+                val array = json.optJSONArray("words")
+                if (array != null) {
+                    for (i in 0 until array.length()) {
+                        val word = array.optJSONObject(i) ?: continue
+                        val text = word.optString("word").trim()
+                        if (text.isEmpty()) continue
+                        val start = word.optDouble("start", Double.NaN)
+                        val end = word.optDouble("end", Double.NaN)
+                        if (start.isNaN() || end.isNaN() || end <= start) continue
+                        words.add(SpokenWord(start.coerceIn(0.0, clipSourceDuration), end.coerceIn(0.0, clipSourceDuration), text))
+                    }
+                }
+                if (words.isEmpty()) {
+                    val segments = json.optJSONArray("segments")
+                    if (segments != null) {
+                        for (i in 0 until segments.length()) {
+                            val segment = segments.optJSONObject(i) ?: continue
+                            val text = segment.optString("text").trim()
+                            val start = segment.optDouble("start", Double.NaN)
+                            val end = segment.optDouble("end", Double.NaN)
+                            if (text.isEmpty() || start.isNaN() || end.isNaN() || end <= start) continue
+                            words.add(SpokenWord(start.coerceIn(0.0, clipSourceDuration), end.coerceIn(0.0, clipSourceDuration), text))
+                        }
+                    }
+                }
+                if (words.isEmpty() && json.optString("text").isNotBlank()) {
+                    words.add(SpokenWord(0.0, clipSourceDuration, json.optString("text").trim()))
+                }
+                return words
+            } catch (error: Exception) {
+                lastError = error.message ?: "Groq request failed"
+            } finally {
+                runCatching { connection?.disconnect() }
             }
         }
-        if (words.isEmpty()) return emptyList()
-        words.sortBy { it.start }
-        val out = ArrayList<Phrase>()
-        var phraseStart = words[0].start
-        var phraseEnd = words[0].end
-        val parts = ArrayList<String>()
-        parts.add(words[0].text)
-        for (i in 1 until words.size) {
-            val word = words[i]
-            if (word.start - phraseEnd > 0.55) {
-                out.add(Phrase(phraseStart, phraseEnd, parts.joinToString(" ")))
-                phraseStart = word.start
-                phraseEnd = word.end
-                parts.clear()
-                parts.add(word.text)
-            } else {
-                phraseEnd = maxOf(phraseEnd, word.end)
-                parts.add(word.text)
-            }
-        }
-        out.add(Phrase(phraseStart, phraseEnd, parts.joinToString(" ")))
-        return out.filter { phrase -> phrase.text.any { it.isLetterOrDigit() } }
+        throw IllegalStateException("Groq transcription failed: $lastError")
     }
 
     /** Groq picks which phrases are complete, clean takes (YouReel's Clean prompt). */
@@ -342,13 +416,14 @@ class YouReelViewModel(application: Application, private val path: String) : And
                 "Clips:\n" + candidates.toString()
         var lastError = "unknown error"
         for (model in CLEAN_MODELS) {
+            var connection: HttpURLConnection? = null
             try {
                 val body = JSONObject()
                     .put("model", model)
                     .put("temperature", 0.1)
                     .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
                     .toString()
-                val connection = (URL(GROQ_URL).openConnection() as HttpURLConnection).apply {
+                val conn = (URL("$GROQ_BASE/chat/completions").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 30000
                     readTimeout = 120000
@@ -357,12 +432,13 @@ class YouReelViewModel(application: Application, private val path: String) : And
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("User-Agent", "youreel/1.0")
                 }
-                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                val code = connection.responseCode
-                val reply = (if (code in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-                connection.disconnect()
+                connection = conn
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val reply = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
                 if (code !in 200..299) {
-                    lastError = "Groq HTTP $code"
+                    val detail = runCatching { JSONObject(reply).optJSONObject("error")?.optString("message") }.getOrNull()
+                    lastError = "Groq HTTP $code" + if (detail.isNullOrBlank()) "" else ": $detail"
                     continue
                 }
                 val content = JSONObject(reply).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content") ?: ""
@@ -378,9 +454,37 @@ class YouReelViewModel(application: Application, private val path: String) : And
                 }
             } catch (error: Exception) {
                 lastError = error.message ?: "Groq request failed"
+            } finally {
+                runCatching { connection?.disconnect() }
             }
         }
         throw IllegalStateException("Clean failed: $lastError")
+    }
+
+    /** Words grouped into spoken phrases: a pause longer than 0.55s starts a new phrase. */
+    private fun phrasesFrom(words: List<SpokenWord>): List<Phrase> {
+        if (words.isEmpty()) return emptyList()
+        val sorted = words.sortedBy { it.start }
+        val out = ArrayList<Phrase>()
+        var phraseStart = sorted[0].start
+        var phraseEnd = sorted[0].end
+        val parts = ArrayList<String>()
+        parts.add(sorted[0].text)
+        for (i in 1 until sorted.size) {
+            val word = sorted[i]
+            if (word.start - phraseEnd > 0.55) {
+                out.add(Phrase(phraseStart, phraseEnd, parts.joinToString(" ")))
+                phraseStart = word.start
+                phraseEnd = word.end
+                parts.clear()
+                parts.add(word.text)
+            } else {
+                phraseEnd = maxOf(phraseEnd, word.end)
+                parts.add(word.text)
+            }
+        }
+        out.add(Phrase(phraseStart, phraseEnd, parts.joinToString(" ")))
+        return out.filter { phrase -> phrase.text.any { it.isLetterOrDigit() } }
     }
 }
 
@@ -388,21 +492,13 @@ class YouReelViewModel(application: Application, private val path: String) : And
 fun YouReelSheet(youreel: YouReelViewModel, editor: EditorViewModel, preferClip: String?, onDismiss: () -> Unit) {
     val ui by youreel.ui.collectAsStateWithLifecycle()
     val editorUi by editor.ui.collectAsStateWithLifecycle()
-    val store = editor.models
-    val models by store.state.collectAsStateWithLifecycle()
     val view = editorUi.view
     val videos = view?.clips?.filter { it.kind == ClipKind.Video }?.sortedBy { it.start } ?: emptyList()
-    LaunchedEffect(Unit) { store.refresh() }
     LaunchedEffect(preferClip, videos.size) {
         val wanted = preferClip?.takeIf { id -> videos.any { it.id == id } } ?: ui.clipId?.takeIf { id -> videos.any { it.id == id } }
         (wanted ?: videos.maxByOrNull { it.duration }?.id)?.let(youreel::chooseClip)
     }
-    LaunchedEffect(models.info.transcribers) {
-        if (ui.model == null || models.info.transcribers.none { it.id == ui.model && it.downloaded }) {
-            models.info.transcribers.firstOrNull { it.downloaded }?.let { youreel.chooseModel(it.id) }
-        }
-    }
-    val ready = !ui.busy && ui.clipId != null && ui.model != null && models.info.transcribers.any { it.id == ui.model && it.downloaded }
+    val ready = !ui.busy && ui.clipId != null && ui.apiKey.isNotBlank()
     ToolPanel("YouReel", onClose = onDismiss, scroll = false, padding = PaddingValues(0.dp)) {
         Column(
             Modifier.fillMaxWidth().heightIn(max = 520.dp).padding(horizontal = 16.dp).imePadding().verticalScroll(rememberScrollState()),
@@ -417,9 +513,7 @@ fun YouReelSheet(youreel: YouReelViewModel, editor: EditorViewModel, preferClip:
                     "${clip.name.ifBlank { "video" }.take(16)} @ ${"%.1f".format(clip.start)}s"
                 }, youreel::chooseClip)
             }
-            SectionLabel("Speech model (downloads once)")
-            ModelPicker(models.info.transcribers, ui.model, models.downloads, { youreel.chooseModel(it.id) }, store::download)
-            SectionLabel("Groq API key (for Clean)")
+            SectionLabel("Groq API key (powers Auto Trim and Clean)")
             OutlinedTextField(
                 value = ui.apiKey,
                 onValueChange = youreel::setKeyDraft,
@@ -433,10 +527,10 @@ fun YouReelSheet(youreel: YouReelViewModel, editor: EditorViewModel, preferClip:
             }
             ui.error?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
             ui.message?.let { Text(it, color = Palette.text, fontSize = 12.sp) }
-            if (ui.busy) JobProgress(ui.stage.ifBlank { "working" }, ui.fraction)
+            if (ui.busy) JobProgress(ui.stage.ifBlank { "working" }, 0f)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { youreel.run(editor, clean = false) }, enabled = ready, modifier = Modifier.weight(1f)) { Text("Auto Trim") }
-                Button(onClick = { youreel.run(editor, clean = true) }, enabled = ready && ui.apiKey.isNotBlank(), modifier = Modifier.weight(1f)) { Text("Clean (AI)") }
+                Button(onClick = { youreel.run(editor, clean = true) }, enabled = ready, modifier = Modifier.weight(1f)) { Text("Clean (AI)") }
             }
             if (ui.busy) {
                 OutlinedButton(onClick = youreel::cancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
